@@ -1,65 +1,29 @@
 import math
-import numpy as np
 
-GAMMA_DEFAULT = 1.4
+import numpy as np
+from scipy.integrate import solve_ivp
+
+from .wedge import GAMMA_DEFAULT, oblique_shock
 
 
 def taylor_maccoll_rhs(theta: float,
                        y: np.ndarray,
                        gamma: float = GAMMA_DEFAULT) -> np.ndarray:
-    """
-    Right-hand side of the Taylor–Maccoll ODE in first-order form.
+    """First-order Taylor-Maccoll equations for conical velocity components."""
+    Vr, Vtheta = y
+    q2 = Vr * Vr + Vtheta * Vtheta
+    N = 0.5 * (gamma - 1.0) * (1.0 - q2)
+    cot_theta = math.cos(theta) / math.sin(theta)
+    denominator = N - Vtheta * Vtheta
+    if abs(denominator) < 1e-10:
+        raise ValueError("Taylor-Maccoll integration reached a singular point.")
 
-    Parameters
-    ----------
-    theta : float
-        Polar angle (rad).
-    y : array_like, shape (2,)
-        State vector [F, F_theta], where
-        F       = F(theta)
-        F_theta = dF/dtheta.
-    gamma : float
-        Heat-capacity ratio.
-
-    Returns
-    -------
-    dy_dtheta : ndarray, shape (2,)
-        [dF/dtheta, dF_theta/dtheta].
-    """
-    F, F_theta = y
-
-    # cot(theta) با مراقبت از تکینگی نزدیک θ = 0
-    s = math.sin(theta)
-    c = math.cos(theta)
-    cot_theta = c / s if abs(s) > 1e-10 else 0.0
-
-    # معادله‌ی Taylor–Maccoll
-    A = 0.5 * (gamma + 1.0) * F_theta**2 - 0.5 * (gamma - 1.0) * (1.0 - F**2)
-    B = ((gamma - 1.0) * (1.0 - F**2) * F
-         + 0.5 * (gamma - 1.0) * cot_theta * (1.0 - F**2) * F_theta
-         - gamma * F * F_theta**2
-         - 0.5 * (gamma - 1.0) * cot_theta * F**3)
-
-    dF_dtheta = F_theta
-
-    # جلوگیری از blow-up وقتی A خیلی کوچک است
-    if abs(A) < 1e-12:
-        dFtheta_dtheta = 0.0
-    else:
-        dFtheta_dtheta = B / A
-
-    return np.array([dF_dtheta, dFtheta_dtheta])
-
-
-# ---------- حل عددی Taylor–Maccoll روی θ ----------
-
-def _rk4_step(f, theta, y, h, gamma):
-    """یک گام ساده RK4 برای y' = f(theta, y)."""
-    k1 = f(theta,           y,             gamma)
-    k2 = f(theta + 0.5*h,   y + 0.5*h*k1,  gamma)
-    k3 = f(theta + 0.5*h,   y + 0.5*h*k2,  gamma)
-    k4 = f(theta + h,       y + h*k3,      gamma)
-    return y + (h/6.0) * (k1 + 2*k2 + 2*k3 + k4)
+    dVr_dtheta = Vtheta
+    dVtheta_dtheta = (
+        Vtheta * Vr
+        - N * (2.0 * Vr + Vtheta * cot_theta)
+    ) / denominator
+    return np.array([dVr_dtheta, dVtheta_dtheta])
 
 
 def solve_cone(M1: float,
@@ -67,77 +31,67 @@ def solve_cone(M1: float,
                gamma: float = GAMMA_DEFAULT,
                n_theta: int = 400):
     """
-    Solve the Taylor–Maccoll ODE from the axis (theta=0) to the cone surface.
+    Solve the Taylor-Maccoll velocity equations in the shock layer.
 
-    Educational 1D solver:
-
-        F(0) = 1,  F'(0) = 0  (شرط تقارن روی محور)
-
-    Parameters
-    ----------
-    M1 : float
-        Free-stream Mach number.
-    theta_deg : float
-        Cone half-angle (degrees).
-    gamma : float
-        Heat-capacity ratio.
-    n_theta : int
-        Number of theta points.
-
-    Returns
-    -------
-    theta : ndarray (n_theta,)
-    F     : ndarray (n_theta,)
-    F_th  : ndarray (n_theta,)
-    M     : ndarray (n_theta,)
-        Local Mach number along each ray.
-    p_over_p1 : ndarray (n_theta,)
-        Approximate p(theta)/p1 (ایزنتروپیک).
+    The profile is returned from the conical shock angle down to the
+    cone surface.  Velocity components are normalized by the upstream
+    free-stream velocity.
     """
+    if not math.isfinite(M1) or M1 <= 1.0:
+        raise ValueError("M1 must be a finite Mach number greater than 1.")
+    if not math.isfinite(gamma) or gamma <= 1.0:
+        raise ValueError("gamma must be a finite value greater than 1.")
+    if not math.isfinite(theta_deg) or theta_deg <= 0.0:
+        raise ValueError("theta_deg must be finite and greater than 0.")
+    if not isinstance(n_theta, int) or n_theta < 20:
+        raise ValueError("n_theta must be an integer greater than or equal to 20.")
+
     theta_c = math.radians(theta_deg)
-    theta = np.linspace(0.0, theta_c, n_theta)
+    beta, p2_p1, T2_T1, M2 = oblique_shock(M1, theta_c, gamma)
+    theta = np.linspace(beta, theta_c, n_theta)
 
-    # شرط اولیه روی محور
-    y = np.array([1.0, 0.0])  # [F, F_theta]
+    V2_V1 = math.sqrt(T2_T1 * M2 * M2 / (M1 * M1))
+    y0 = np.array([
+        V2_V1 * math.cos(theta_c),
+        -V2_V1 * math.sin(theta_c),
+    ])
 
-    F_vals = np.zeros(n_theta)
-    G_vals = np.zeros(n_theta)
-    F_vals[0] = y[0]
-    G_vals[0] = y[1]
+    solution = solve_ivp(
+        fun=lambda angle, state: taylor_maccoll_rhs(angle, state, gamma),
+        t_span=(beta, theta_c),
+        y0=y0,
+        t_eval=theta,
+        method="RK45",
+        rtol=1e-8,
+        atol=1e-10,
+        max_step=(beta - theta_c) / (n_theta - 1),
+    )
+    if not solution.success:
+        raise RuntimeError(f"Taylor-Maccoll integration failed: {solution.message}")
 
-    for i in range(n_theta - 1):
-        h = theta[i+1] - theta[i]
-        y = _rk4_step(taylor_maccoll_rhs, theta[i], y, h, gamma)
-        F_vals[i+1] = y[0]
-        G_vals[i+1] = y[1]
-
-    # تبدیل F به Mach و p/p1 به صورت مدل آموزشی
-    q = np.abs(F_vals)  # سرعت بی‌بعد ساده
-
-    num = (M1**2) * q**2
-    den = 1.0 + 0.5 * (gamma - 1.0) * (M1**2) * (1.0 - q**2)
-    M_vals = np.sqrt(np.maximum(num / den, 1e-12))
-
-    T_over_Tinf = 1.0 + 0.5 * (gamma - 1.0) * (M1**2) * (1.0 - q**2)
-    p_over_pinf = T_over_Tinf**(gamma / (gamma - 1.0))
-
-    # p1 را فعلاً همان p∞ می‌گیریم
-    p_over_p1 = p_over_pinf
+    F_vals = solution.y[0]
+    G_vals = solution.y[1]
+    q2 = np.maximum(F_vals * F_vals + G_vals * G_vals, 0.0)
+    T_over_Tinf = 1.0 + 0.5 * (gamma - 1.0) * M1 * M1 * (1.0 - q2)
+    T_over_Tinf = np.maximum(T_over_Tinf, 1e-12)
+    M_vals = M1 * np.sqrt(q2 / T_over_Tinf)
+    p_over_p1 = T_over_Tinf ** (gamma / (gamma - 1.0))
 
     return theta, F_vals, G_vals, M_vals, p_over_p1
 
 
-# برای سازگاری با __init__.py
 def taylor_maccoll_solution(M1: float,
                             theta_deg: float,
                             gamma: float = GAMMA_DEFAULT,
                             n_theta: int = 400):
-    """Alias روی solve_cone برای API قدیمی‌تر."""
-    return solve_cone(M1=M1, theta_deg=theta_deg,
-                      gamma=gamma, n_theta=n_theta)
+    """Compatibility alias for solve_cone."""
+    return solve_cone(
+        M1=M1,
+        theta_deg=theta_deg,
+        gamma=gamma,
+        n_theta=n_theta,
+    )
 
-
-# ---------- ساخت میدان دوبعدی برای مقایسه با wedge ----------
 
 def cone_field_tm(M1: float,
                   theta_deg: float,
@@ -145,58 +99,36 @@ def cone_field_tm(M1: float,
                   nx: int = 200,
                   ny: int = 200,
                   gamma: float = GAMMA_DEFAULT):
-    """
-    Build a 2D Mach / p/p1 field for the Taylor–Maccoll cone solution.
+    """Build a two-dimensional Mach and pressure field in the conical shock layer."""
+    if not math.isfinite(L) or L <= 0.0:
+        raise ValueError("L must be finite and greater than 0.")
+    if not isinstance(nx, int) or nx < 2:
+        raise ValueError("nx must be an integer greater than or equal to 2.")
+    if not isinstance(ny, int) or ny < 2:
+        raise ValueError("ny must be an integer greater than or equal to 2.")
 
-    این تابع از حل ۱بعدی Taylor–Maccoll (solve_cone) استفاده می‌کند و
-    آن را روی صفحه‌ی (x, r) نگاشت می‌کند.
-
-    Parameters
-    ----------
-    M1 : float
-        Free-stream Mach number.
-    theta_deg : float
-        Cone half-angle (degrees).
-    L : float
-        Normalized axial length.
-    nx, ny : int
-        Grid resolution in x (streamwise) and r (radial).
-    gamma : float
-        Heat-capacity ratio.
-
-    Returns
-    -------
-    X, R : ndarray (ny, nx)
-        Meshgrid of x and r.
-    Mach : ndarray (ny, nx)
-        Mach field (NaN خارج از مخروط).
-    P : ndarray (ny, nx)
-        p/p1 field (NaN خارج از مخروط).
-    """
     theta_c = math.radians(theta_deg)
-
-    # ۱) حل ۱بعدی روی θ
+    beta, *_ = oblique_shock(M1, theta_c, gamma)
     theta_1d, _, _, M_1d, p_over_p1_1d = solve_cone(
-        M1=M1, theta_deg=theta_deg, gamma=gamma, n_theta=600
+        M1=M1,
+        theta_deg=theta_deg,
+        gamma=gamma,
+        n_theta=600,
     )
 
-    # ۲) شبکه‌ی (x, r)
     x = np.linspace(0.0, L, nx)
-    r = np.linspace(0.0, L * math.tan(theta_c), ny)
+    r = np.linspace(0.0, L * math.tan(beta), ny)
     X, R = np.meshgrid(x, r)
-
-    # ۳) زاویه‌ی θ برای هر نقطه
     X_safe = np.where(X > 1e-8, X, 1e-8)
     TH = np.arctan2(R, X_safe)
 
     Mach = np.full_like(X, np.nan, dtype=float)
     P = np.full_like(X, np.nan, dtype=float)
+    inside = (TH >= theta_c - 1e-8) & (TH <= beta + 1e-8)
 
-    inside = TH <= theta_c + 1e-8  # داخل مخروط
-
-    theta_min = theta_1d[0]
-    theta_max = theta_1d[-1]
-    t_norm = (TH[inside] - theta_min) / (theta_max - theta_min)
+    theta_min = theta_c
+    theta_max = beta
+    t_norm = (theta_max - TH[inside]) / (theta_max - theta_min)
     t_norm = np.clip(t_norm, 0.0, 1.0)
 
     idx_f = t_norm * (len(theta_1d) - 1)
@@ -205,10 +137,6 @@ def cone_field_tm(M1: float,
     w1 = idx_f - i0
     w0 = 1.0 - w1
 
-    Mach_flat = w0 * M_1d[i0] + w1 * M_1d[i1]
-    P_flat = w0 * p_over_p1_1d[i0] + w1 * p_over_p1_1d[i1]
-
-    Mach[inside] = Mach_flat
-    P[inside] = P_flat
-
+    Mach[inside] = w0 * M_1d[i0] + w1 * M_1d[i1]
+    P[inside] = w0 * p_over_p1_1d[i0] + w1 * p_over_p1_1d[i1]
     return X, R, Mach, P

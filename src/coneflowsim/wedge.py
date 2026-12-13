@@ -3,9 +3,18 @@ from typing import Tuple
 
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy import optimize
+from scipy.optimize import brentq
 
 GAMMA_DEFAULT: float = 1.4
+
+
+def _validate_supersonic_inputs(M1: float, theta: float, gamma: float) -> None:
+    if not math.isfinite(M1) or M1 <= 1.0:
+        raise ValueError("M1 must be a finite Mach number greater than 1.")
+    if not math.isfinite(gamma) or gamma <= 1.0:
+        raise ValueError("gamma must be a finite value greater than 1.")
+    if not math.isfinite(theta) or theta < 0.0:
+        raise ValueError("theta must be a finite, non-negative angle in radians.")
 
 
 def oblique_shock(
@@ -37,43 +46,43 @@ def oblique_shock(
         Downstream Mach number immediately behind the shock.
     """
 
+    _validate_supersonic_inputs(M1, theta, gamma)
+
+    if theta == 0.0:
+        return math.asin(1.0 / M1), 1.0, 1.0, M1
+
     def f(beta: float) -> float:
         """Theta–beta–Mach relation: f(beta) = tan(theta) − RHS(beta)."""
         Mn1_sq = (M1 * math.sin(beta)) ** 2
         num = 2.0 * (Mn1_sq - 1.0)
         den = M1**2 * (gamma + math.cos(2.0 * beta)) + 2.0
-        rhs = num / (den * math.tan(beta))  # = tan(theta_beta)
+        rhs = num / (den * math.tan(beta))
         return math.tan(theta) - rhs
 
-    # --- robust bracketing for the weak solution in (theta, pi/2) -----------
-    beta_min = theta + math.radians(0.1)         
-    beta_max = 0.5 * math.pi - math.radians(0.1)  
+    beta_min = theta + math.radians(0.05)
+    beta_max = math.pi / 2.0 - math.radians(0.05)
 
-    betas = np.linspace(beta_min, beta_max, 400)
-    vals = [f(b) for b in betas]
-
-    beta_lo = None
-    beta_hi = None
-    for i in range(len(betas) - 1):
-        v1, v2 = vals[i], vals[i + 1]
-        if math.isnan(v1) or math.isnan(v2):
-            continue
-        if v1 == 0.0:
-            beta_lo = betas[i]
-            beta_hi = betas[i + 1]
+    betas = np.linspace(beta_min, beta_max, 2000)
+    bracket = None
+    previous_beta = betas[0]
+    previous_value = f(previous_beta)
+    for beta_candidate in betas[1:]:
+        candidate_value = f(beta_candidate)
+        if previous_value == 0.0:
+            bracket = (previous_beta, beta_candidate)
             break
-        if v1 * v2 < 0.0:
-            beta_lo = betas[i]
-            beta_hi = betas[i + 1]
+        if previous_value * candidate_value < 0.0:
+            bracket = (previous_beta, beta_candidate)
             break
+        previous_beta = beta_candidate
+        previous_value = candidate_value
 
-    if beta_lo is None or beta_hi is None:
+    if bracket is None:
         raise ValueError(
             f"Could not bracket oblique-shock angle for "
             f"M1={M1}, theta={theta:.4f} rad, gamma={gamma}."
         )
-
-    beta = optimize.brentq(f, beta_lo, beta_hi)
+    beta = brentq(f, bracket[0], bracket[1], xtol=1e-12, rtol=1e-12)
 
     # --- Normal-shock relations ---------------------------------------------
     Mn1 = M1 * math.sin(beta)
@@ -119,6 +128,14 @@ def wedge_field(
     M2 : float
         Downstream Mach number immediately behind the shock.
     """
+    if not math.isfinite(theta_deg):
+        raise ValueError("theta_deg must be finite.")
+    if not math.isfinite(L) or L <= 0.0:
+        raise ValueError("L must be finite and greater than 0.")
+    if not isinstance(nx, int) or nx < 2:
+        raise ValueError("nx must be an integer greater than or equal to 2.")
+    if not isinstance(ny, int) or ny < 2:
+        raise ValueError("ny must be an integer greater than or equal to 2.")
     theta = math.radians(theta_deg)
 
     # Solve oblique shock (weak solution)

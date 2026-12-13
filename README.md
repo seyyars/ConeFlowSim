@@ -38,3 +38,23 @@ ConeFlowSim/
 ├ refs.bib            # BibTeX entry for the Zenodo record
 ├ LICENSE             # MIT
 └ README.md
+
+## Installation
+
+```bash
+python -m pip install -e ".[test]"
+python -m pytest -q
+```
+
+## Basic usage
+
+```python
+from coneflowsim import solve_cone, wedge_field, comparison_plot
+
+theta, F, G, Mach, pressure = solve_cone(
+    M1=3.0,
+    theta_deg=10.0,
+)
+
+fig, axes = comparison_plot(M1=3.0, theta_deg=10.0)
+```
